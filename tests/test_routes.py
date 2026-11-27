@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import io
 import tempfile
+import threading
 import unittest
 
 from app import create_app, models
@@ -147,6 +148,59 @@ class RouteFlowTests(unittest.TestCase):
         resp = self.client.post("/jobs/demo", follow_redirects=True)
         self.assertEqual(resp.status_code, 200)
         self.assertIn("示例录音", resp.get_data(as_text=True))
+
+    def test_demo_full_dataset_has_two_conflicts_and_no_missing(self):
+        resp = self.client.post(
+            "/jobs/demo", data={"dataset": "full"}, follow_redirects=True
+        )
+        self.assertEqual(resp.status_code, 200)
+        text = resp.get_data(as_text=True)
+        self.assertIn("并发演示录音", text)
+        self.assertIn("分歧 2，待裁 2", text)
+        self.assertIn("缺标 0", text)
+
+    def test_two_windows_concurrent_adjudicate_then_gold(self):
+        """两个浏览器窗口同时各裁一处：两处都保存成功，金标含两处结果。"""
+        a = ("start_ms,end_ms,label\n0,3000,有人声\n3000,5000,无人声\n"
+             "5000,8000,有人声\n8000,10000,无人声\n10000,12000,有人声\n")
+        b = ("start_ms,end_ms,label\n0,3000,有人声\n3000,5000,有人声\n"
+             "5000,8000,有人声\n8000,10000,有人声\n10000,12000,有人声\n")
+        self._create(a=a, b=b, duration=12000)
+
+        barrier = threading.Barrier(2)
+        responses = [None, None]
+
+        def post_adj(i, start, end):
+            client = self.app.test_client()  # 每个窗口独立的会话
+            barrier.wait(timeout=10)
+            responses[i] = client.post(
+                "/jobs/1/adjudicate",
+                data={"start_ms": str(start), "end_ms": str(end), "label": "无人声",
+                      "version_a": "1", "version_b": "1"},
+                follow_redirects=True,
+            )
+
+        threads = [
+            threading.Thread(target=post_adj, args=(0, 3000, 5000)),
+            threading.Thread(target=post_adj, args=(1, 8000, 10000)),
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(30)
+            self.assertFalse(t.is_alive())
+
+        for resp in responses:
+            self.assertEqual(resp.status_code, 200)
+            self.assertIn("作出裁决", resp.get_data(as_text=True))
+        # 两处裁决都落库 -> 金标就绪，且 CSV 同时包含两处裁决结果
+        gold = self.client.get("/jobs/1/gold.csv")
+        self.assertEqual(gold.status_code, 200)
+        text = gold.get_data(as_text=True)
+        self.assertIn("3000,5000,无人声", text)
+        self.assertIn("8000,10000,无人声", text)
+        self.assertIn("0,3000,有人声", text)
+        self.assertIn("10000,12000,有人声", text)
 
     def test_404_for_unknown_job(self):
         self.assertEqual(self.client.get("/jobs/999").status_code, 404)

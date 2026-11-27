@@ -21,7 +21,8 @@
     <button type="submit" class="btn btn-primary">创建任务并对齐时间轴</button>
   </form>
   <form method="post" action="{{ url_for('main.create_demo') }}" class="demo-form">
-    <button type="submit" class="btn btn-ghost">载入内置示例数据（10000ms，含一致/分歧/缺标）</button>
+    <button type="submit" name="dataset" value="basic" class="btn btn-ghost">载入内置示例数据（10000ms，含一致/分歧/缺标）</button>
+    <button type="submit" name="dataset" value="full" class="btn btn-ghost">载入并发演示任务（12000ms，全段覆盖、恰好两处分歧，裁完即出金标）</button>
   </form>
 </section>
 

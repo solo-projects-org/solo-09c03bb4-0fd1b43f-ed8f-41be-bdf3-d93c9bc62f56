@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 端到端手工冒烟脚本：在已启动的服务上走一遍 建任务→裁决→换表→金标。
+# 端到端手工冒烟脚本：在已启动的服务上走一遍 建任务→裁决→换表→并发裁决→金标。
 # 用法：先启动服务（python wsgi.py 或 docker compose up），再运行本脚本。
 set -euo pipefail
 BASE="${BASE:-http://127.0.0.1:5000}"
@@ -37,4 +37,24 @@ PY
 
 echo "== 金标在存在缺标时应被拒（302）"
 curl_s -o /dev/null -w "gold http=%{http_code} (期望 302)\n" "$BASE/jobs/1/gold.csv"
-echo "完成。打开 $BASE/jobs/1 可继续在网页上操作。"
+
+echo "== 并发演示：全段覆盖、两处分歧的任务（samples/full_*_v1.csv，12000ms）"
+curl_s -X POST "$BASE/jobs/new" \
+  -F "name=smoke-concurrent" -F "duration_ms=12000" \
+  -F "csv_a=@samples/full_a_v1.csv;type=text/csv" \
+  -F "csv_b=@samples/full_b_v1.csv;type=text/csv" -o /dev/null -w "http=%{http_code}\n"
+
+echo "== 两个窗口同时各裁一处（并行发两个请求）"
+curl_s -X POST "$BASE/jobs/2/adjudicate" \
+  -d "start_ms=3000&end_ms=5000&label=silence&version_a=1&version_b=1" -o /dev/null &
+curl_s -X POST "$BASE/jobs/2/adjudicate" \
+  -d "start_ms=8000&end_ms=10000&label=silence&version_a=1&version_b=1" -o /dev/null &
+wait
+
+echo "== 两处并发裁决都保留 -> 金标应可下载（200）且包含两处结果"
+curl_s -o /tmp/smoke_gold.csv -w "gold http=%{http_code} (期望 200)\n" "$BASE/jobs/2/gold.csv"
+grep -q "3000,5000,无人声" /tmp/smoke_gold.csv && echo "  含裁决一：3000,5000,无人声"
+grep -q "8000,10000,无人声" /tmp/smoke_gold.csv && echo "  含裁决二：8000,10000,无人声"
+rm -f /tmp/smoke_gold.csv
+
+echo "完成。打开 $BASE/jobs/1 与 $BASE/jobs/2 可继续在网页上操作。"

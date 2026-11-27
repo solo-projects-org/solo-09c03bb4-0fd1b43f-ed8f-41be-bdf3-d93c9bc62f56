@@ -10,6 +10,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY app ./app
 COPY wsgi.py ./wsgi.py
+COPY samples ./samples
 
 # SQLite 数据文件放在挂载卷里
 RUN mkdir -p /app/data

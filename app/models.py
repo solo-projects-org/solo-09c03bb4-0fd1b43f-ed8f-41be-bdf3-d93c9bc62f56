@@ -8,6 +8,15 @@
 - agreed   两侧都标了且标签一致 -> 直接采用
 - conflict 两侧都标了但标签不同 -> 需审核员裁决
 - missing  至少一侧缺标        -> 仍算缺标，不能当成无人声
+
+并发约定：所有写操作（建任务/换表/裁决）都在 write_tx（BEGIN IMMEDIATE）
+事务内完成「读版本号 -> 校验 -> 改-写」全过程。进入事务即取得写锁，
+事务内读到的版本号与有效裁决一定是最新已提交状态：
+- 两个审核员同时裁不同片段 -> 串行提交，两处裁决都保留；
+- 裁决与换表交错 -> 谁先提交谁生效；换表先生效时，旧页面的裁决提交
+  在事务内发现版本号已变，整体退回（StaleVersionError），不改任何数据；
+- 换表事务只做内存计算与写库（文件解析在事务外完成），其他录音的
+  写操作只需毫秒级排队（busy_timeout），不会被拒绝或丢失。
 """
 from __future__ import annotations
 
@@ -15,6 +24,7 @@ import bisect
 import csv
 import io
 import sqlite3
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Optional
 
@@ -37,6 +47,42 @@ class ValidationError(ValueError):
 
 class StaleVersionError(Exception):
     """页面基于旧版本提交：表已换新，旧页面的裁决/换表提交一律退回。"""
+
+
+# --------------------------------------------------------------------------- #
+# 事务边界（并发安全的核心）
+# --------------------------------------------------------------------------- #
+@contextmanager
+def write_tx(conn: sqlite3.Connection):
+    """原子写事务：BEGIN IMMEDIATE 进入即取写锁。
+
+    取锁成功后才读版本号/有效裁决，因此事务内的「读-校验-改-写」与其他
+    写事务完全串行，杜绝两个请求各读旧快照再互相覆盖（lost update）。
+    任何异常都会整体回滚，不会留下半截修改；锁等待时长由连接的
+    busy_timeout 决定（见 db.connect）。
+    """
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield
+    except Exception:
+        conn.rollback()
+        raise
+    else:
+        conn.commit()
+
+
+@contextmanager
+def read_tx(conn: sqlite3.Connection):
+    """一致性只读快照：同一事务内的多次 SELECT 看到同一个提交点。
+
+    WAL 模式下只读快照既不阻塞其他读，也不阻塞写；用于渲染页面与导出
+    金标，避免并发换表恰好提交在两次 SELECT 之间导致视图撕裂。
+    """
+    conn.execute("BEGIN")
+    try:
+        yield
+    finally:
+        conn.rollback()  # 只读事务直接结束，不落任何修改
 
 
 # --------------------------------------------------------------------------- #
@@ -244,21 +290,22 @@ def create_job(
     # 两张表都先校验通过，再写库；任一非法则不产生任何改动
     rows_a = validate_rows(rows_a, duration_ms)
     rows_b = validate_rows(rows_b, duration_ms)
-    cur = conn.execute(
-        "INSERT INTO job (name, duration_ms, version_a, version_b) VALUES (?, ?, 1, 1)",
-        (name, duration_ms),
-    )
-    job_id = cur.lastrowid
-    conn.executemany(
-        "INSERT INTO annotation (job_id, annotator, version, start_ms, end_ms, label)"
-        " VALUES (?, 'A', 1, ?, ?, ?)",
-        [(job_id, s, e, lab) for s, e, lab in rows_a],
-    )
-    conn.executemany(
-        "INSERT INTO annotation (job_id, annotator, version, start_ms, end_ms, label)"
-        " VALUES (?, 'B', 1, ?, ?, ?)",
-        [(job_id, s, e, lab) for s, e, lab in rows_b],
-    )
+    with write_tx(conn):
+        cur = conn.execute(
+            "INSERT INTO job (name, duration_ms, version_a, version_b) VALUES (?, ?, 1, 1)",
+            (name, duration_ms),
+        )
+        job_id = cur.lastrowid
+        conn.executemany(
+            "INSERT INTO annotation (job_id, annotator, version, start_ms, end_ms, label)"
+            " VALUES (?, 'A', 1, ?, ?, ?)",
+            [(job_id, s, e, lab) for s, e, lab in rows_a],
+        )
+        conn.executemany(
+            "INSERT INTO annotation (job_id, annotator, version, start_ms, end_ms, label)"
+            " VALUES (?, 'B', 1, ?, ?, ?)",
+            [(job_id, s, e, lab) for s, e, lab in rows_b],
+        )
     return job_id
 
 
@@ -292,74 +339,78 @@ def replace_table(
 ) -> None:
     if annotator not in ("A", "B"):
         raise ValidationError("标注员只能是 A 或 B")
-    job = get_job(conn, job_id)
-    if job["version_a"] != expected_version_a or job["version_b"] != expected_version_b:
-        raise StaleVersionError("表已换新，旧页面的提交已退回，请刷新后再操作")
+    # 整个「核对版本 -> 校验新表 -> 重算保留 -> 换表」在一个写事务里完成：
+    # 并发的裁决/换表要么排在本事务之前（被读到并参与保留计算），
+    # 要么排在之后（看到新版本号），不会出现交错写坏数据。
+    with write_tx(conn):
+        job = get_job(conn, job_id)
+        if job["version_a"] != expected_version_a or job["version_b"] != expected_version_b:
+            raise StaleVersionError("表已换新，旧页面的提交已退回，请刷新后再操作")
 
-    # 先校验新表；非法则直接抛错，库内原标注与裁决保持不变
-    new_rows = validate_rows(new_rows, job["duration_ms"])
+        # 先校验新表；非法则抛错回滚，库内原标注与裁决保持不变
+        new_rows = validate_rows(new_rows, job["duration_ms"])
 
-    other = "B" if annotator == "A" else "A"
-    other_rows = _current_annotations(conn, job, other)
-    new_intervals = [Interval(s, e, lab) for s, e, lab in new_rows]
-    new_slices = build_slices(
-        new_intervals if annotator == "A" else _intervals(other_rows),
-        new_intervals if annotator == "B" else _intervals(other_rows),
-        job["duration_ms"],
-    )
+        other = "B" if annotator == "A" else "A"
+        other_rows = _current_annotations(conn, job, other)
+        new_intervals = [Interval(s, e, lab) for s, e, lab in new_rows]
+        new_slices = build_slices(
+            new_intervals if annotator == "A" else _intervals(other_rows),
+            new_intervals if annotator == "B" else _intervals(other_rows),
+            job["duration_ms"],
+        )
 
-    old_active = conn.execute(
-        "SELECT * FROM adjudication WHERE job_id = ? AND active = 1",
-        (job_id,),
-    ).fetchall()
+        old_active = conn.execute(
+            "SELECT * FROM adjudication WHERE job_id = ? AND active = 1",
+            (job_id,),
+        ).fetchall()
 
-    # 在新时间轴上找出「双方原判都没变」且被旧裁决覆盖的部分
-    kept_pieces: list[tuple[int, int, str, Optional[str], Optional[str]]] = []
-    for sl in new_slices:
-        if sl["state"] != CONFLICT:
-            continue
-        for old in old_active:
-            inter_s = max(sl["start_ms"], old["start_ms"])
-            inter_e = min(sl["end_ms"], old["end_ms"])
-            if (
-                inter_s < inter_e
-                and old["basis_a"] == sl["label_a"]
-                and old["basis_b"] == sl["label_b"]
-            ):
-                kept_pieces.append(
-                    (inter_s, inter_e, old["label"], sl["label_a"], sl["label_b"])
-                )
-    kept = _merge_pieces(kept_pieces)
+        # 在新时间轴上找出「双方原判都没变」且被旧裁决覆盖的部分
+        kept_pieces: list[tuple[int, int, str, Optional[str], Optional[str]]] = []
+        for sl in new_slices:
+            if sl["state"] != CONFLICT:
+                continue
+            for old in old_active:
+                inter_s = max(sl["start_ms"], old["start_ms"])
+                inter_e = min(sl["end_ms"], old["end_ms"])
+                if (
+                    inter_s < inter_e
+                    and old["basis_a"] == sl["label_a"]
+                    and old["basis_b"] == sl["label_b"]
+                ):
+                    kept_pieces.append(
+                        (inter_s, inter_e, old["label"], sl["label_a"], sl["label_b"])
+                    )
+        kept = _merge_pieces(kept_pieces)
 
-    # 旧有效裁决一律标记作废（作废记录不会随原判改回而恢复）；
-    # 能保留的部分以新裁决区间重新落库。
-    conn.execute(
-        "UPDATE adjudication SET active = 0, void_reason = ?, voided_at = datetime('now')"
-        " WHERE job_id = ? AND active = 1",
-        (f"table_replaced_{annotator}", job_id),
-    )
-    conn.executemany(
-        "INSERT INTO adjudication (job_id, start_ms, end_ms, label, basis_a, basis_b, active)"
-        " VALUES (?, ?, ?, ?, ?, ?, 1)",
-        [(job_id, s, e, label, ba, bb) for s, e, label, ba, bb in kept],
-    )
+        # 旧有效裁决一律标记作废（作废记录不会随原判改回而恢复）；
+        # 能保留的部分以新裁决区间重新落库。
+        conn.execute(
+            "UPDATE adjudication SET active = 0, void_reason = ?, voided_at = datetime('now')"
+            " WHERE job_id = ? AND active = 1",
+            (f"table_replaced_{annotator}", job_id),
+        )
+        conn.executemany(
+            "INSERT INTO adjudication (job_id, start_ms, end_ms, label, basis_a, basis_b, active)"
+            " VALUES (?, ?, ?, ?, ?, ?, 1)",
+            [(job_id, s, e, label, ba, bb) for s, e, label, ba, bb in kept],
+        )
 
-    side_version_col = "version_a" if annotator == "A" else "version_b"
-    old_version = job[side_version_col]
-    new_version = old_version + 1
-    conn.execute(
-        f"DELETE FROM annotation WHERE job_id = ? AND annotator = ? AND version = ?",
-        (job_id, annotator, old_version),
-    )
-    conn.executemany(
-        "INSERT INTO annotation (job_id, annotator, version, start_ms, end_ms, label)"
-        " VALUES (?, ?, ?, ?, ?, ?)",
-        [(job_id, annotator, new_version, s, e, lab) for s, e, lab in new_rows],
-    )
-    conn.execute(
-        f"UPDATE job SET {side_version_col} = ? WHERE id = ?",
-        (new_version, job_id),
-    )
+        side_version_col = "version_a" if annotator == "A" else "version_b"
+        old_version = job[side_version_col]
+        new_version = old_version + 1
+        conn.execute(
+            f"DELETE FROM annotation WHERE job_id = ? AND annotator = ? AND version = ?",
+            (job_id, annotator, old_version),
+        )
+        conn.executemany(
+            "INSERT INTO annotation (job_id, annotator, version, start_ms, end_ms, label)"
+            " VALUES (?, ?, ?, ?, ?, ?)",
+            [(job_id, annotator, new_version, s, e, lab) for s, e, lab in new_rows],
+        )
+        conn.execute(
+            f"UPDATE job SET {side_version_col} = ? WHERE id = ?",
+            (new_version, job_id),
+        )
 
 
 # --------------------------------------------------------------------------- #
@@ -374,51 +425,55 @@ def adjudicate(
     expected_version_a: int,
     expected_version_b: int,
 ) -> None:
-    job = get_job(conn, job_id)
-    if job["version_a"] != expected_version_a or job["version_b"] != expected_version_b:
-        raise StaleVersionError("表已换新，旧页面的裁决提交已退回，请刷新后再裁决")
-    if label not in LABELS:
-        raise ValidationError("裁决标签只能是「有人声」或「无人声」")
+    # 版本核对、切片定位、旧裁决拆分重写全部在同一个写事务内完成：
+    # 两个审核员同时提交不同片段的裁决时串行落库，两处都保留；
+    # 换表若先生效，本事务内读到的版本号已变，整体退回且不改数据。
+    with write_tx(conn):
+        job = get_job(conn, job_id)
+        if job["version_a"] != expected_version_a or job["version_b"] != expected_version_b:
+            raise StaleVersionError("表已换新，旧页面的裁决提交已退回，请刷新后再裁决")
+        if label not in LABELS:
+            raise ValidationError("裁决标签只能是「有人声」或「无人声」")
 
-    slices = build_view(conn, job)
-    target = next(
-        (
-            sl for sl in slices
-            if sl["start_ms"] == start_ms and sl["end_ms"] == end_ms
-            and sl["state"] == CONFLICT
-        ),
-        None,
-    )
-    if target is None:
-        raise ValidationError(
-            f"[{start_ms}, {end_ms}) 不是当前版本上的待裁决分歧区间，请刷新页面"
+        slices = build_view(conn, job)
+        target = next(
+            (
+                sl for sl in slices
+                if sl["start_ms"] == start_ms and sl["end_ms"] == end_ms
+                and sl["state"] == CONFLICT
+            ),
+            None,
         )
+        if target is None:
+            raise ValidationError(
+                f"[{start_ms}, {end_ms}) 不是当前版本上的待裁决分歧区间，请刷新页面"
+            )
 
-    active = conn.execute(
-        "SELECT * FROM adjudication WHERE job_id = ? AND active = 1", (job_id,)
-    ).fetchall()
-    # 通用拆分：旧裁决与目标区间重叠的中间段被新裁决替换，两侧保留
-    rebuilt: list[tuple[int, int, str, Optional[str], Optional[str]]] = []
-    for old in active:
-        if old["end_ms"] <= start_ms or old["start_ms"] >= end_ms:
-            rebuilt.append((old["start_ms"], old["end_ms"], old["label"],
-                            old["basis_a"], old["basis_b"]))
-            continue
-        if old["start_ms"] < start_ms:
-            rebuilt.append((old["start_ms"], start_ms, old["label"],
-                            old["basis_a"], old["basis_b"]))
-        if old["end_ms"] > end_ms:
-            rebuilt.append((end_ms, old["end_ms"], old["label"],
-                            old["basis_a"], old["basis_b"]))
+        active = conn.execute(
+            "SELECT * FROM adjudication WHERE job_id = ? AND active = 1", (job_id,)
+        ).fetchall()
+        # 通用拆分：旧裁决与目标区间重叠的中间段被新裁决替换，两侧保留
+        rebuilt: list[tuple[int, int, str, Optional[str], Optional[str]]] = []
+        for old in active:
+            if old["end_ms"] <= start_ms or old["start_ms"] >= end_ms:
+                rebuilt.append((old["start_ms"], old["end_ms"], old["label"],
+                                old["basis_a"], old["basis_b"]))
+                continue
+            if old["start_ms"] < start_ms:
+                rebuilt.append((old["start_ms"], start_ms, old["label"],
+                                old["basis_a"], old["basis_b"]))
+            if old["end_ms"] > end_ms:
+                rebuilt.append((end_ms, old["end_ms"], old["label"],
+                                old["basis_a"], old["basis_b"]))
 
-    conn.execute("DELETE FROM adjudication WHERE job_id = ? AND active = 1", (job_id,))
-    conn.executemany(
-        "INSERT INTO adjudication (job_id, start_ms, end_ms, label, basis_a, basis_b, active)"
-        " VALUES (?, ?, ?, ?, ?, ?, 1)",
-        [(job_id, s, e, lab, ba, bb) for s, e, lab, ba, bb in rebuilt],
-    )
-    conn.execute(
-        "INSERT INTO adjudication (job_id, start_ms, end_ms, label, basis_a, basis_b, active)"
-        " VALUES (?, ?, ?, ?, ?, ?, 1)",
-        (job_id, start_ms, end_ms, label, target["label_a"], target["label_b"]),
-    )
+        conn.execute("DELETE FROM adjudication WHERE job_id = ? AND active = 1", (job_id,))
+        conn.executemany(
+            "INSERT INTO adjudication (job_id, start_ms, end_ms, label, basis_a, basis_b, active)"
+            " VALUES (?, ?, ?, ?, ?, ?, 1)",
+            [(job_id, s, e, lab, ba, bb) for s, e, lab, ba, bb in rebuilt],
+        )
+        conn.execute(
+            "INSERT INTO adjudication (job_id, start_ms, end_ms, label, basis_a, basis_b, active)"
+            " VALUES (?, ?, ?, ?, ?, ?, 1)",
+            (job_id, start_ms, end_ms, label, target["label_a"], target["label_b"]),
+        )

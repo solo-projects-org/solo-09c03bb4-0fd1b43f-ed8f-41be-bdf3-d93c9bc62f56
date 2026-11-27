@@ -23,6 +23,11 @@ def create_app(database_path: str | None = None) -> Flask:
     app.config["SECRET_KEY"] = os.environ.get("SECRET_KEY", "dev-secret-key-change-me")
     app.config["MAX_CONTENT_LENGTH"] = 16 * 1024 * 1024  # 限制上传 16MB
 
+    # 确保 SQLite 数据文件所在目录存在（容器内由 Dockerfile 预建，本地首次运行需自建）
+    db_file = app.config["DATABASE"]
+    if db_file != ":memory:":
+        os.makedirs(os.path.dirname(os.path.abspath(db_file)), exist_ok=True)
+
     db.init_app(app)
 
     from .routes import bp
